@@ -1,0 +1,351 @@
+// STEMS Device Controller
+#include <ESP32Servo.h>
+#include <ESP32PWM.h>
+#include <WiFi.h>
+#include "time.h"
+
+// Time / NTP config
+const char* ntpServer          = "pool.ntp.org";
+const long  gmtOffset_sec      = -18000;   // EST (UTC-5)
+const int   daylightOffset_sec = 3600;     // DST offset, applied on top of EST
+
+// WiFi credentials
+// NOTE: replace these placeholders with your actual network name/password
+const char* ssid     = "WIFI";
+const char* password = "PASSWORD";
+
+// Web server state
+WiFiServer server(80);             // listens for incoming HTTP connections on port 80
+String header;                     // accumulates the full raw text of the current HTTP request
+
+unsigned long currentTime  = millis();
+unsigned long previousTime = 0;
+const long timeoutTime     = 2000; // ms — how long a connected client can stay idle before we give up
+
+// Device / mechanism config
+#define NUM_DEVICES 10              // fixed number of servo-driven devices
+float pinion_pitchdiameter = 40.0;  // mm — used to convert linear displacement -> servo angle
+int   timeRest             = 1000;  // ms — rest between load cycles, shared by all devices (not per-profile)
+
+// One device's full load-cycle configuration.
+struct LoadProfile {
+  int   pin;                 // ESP32 GPIO driving this device's servo
+  int   numCycles;           // number of load/unload cycles per activation
+  float displResting;        // mm — fully retracted / idle position
+  float displUnloaded;       // mm — position where the mechanism first contacts the specimen
+  float displPeak;           // mm — position at peak load
+  int   timeEngagement;      // ms — time to move resting -> unloaded
+  int   timeLoading;         // ms — time to move unloaded -> peak (ramp up)
+  int   timeDwell;           // ms — hold time at peak load
+  int   timeUnloading;       // ms — time to move peak -> unloaded (ramp down)
+  int   timeDisengagement;   // ms — time to move unloaded -> resting
+};
+
+// Default profiles, one per device, in pin order. Devices are grouped
+// in sets of three by numCycles (1/2/3), plus one extra device at 3 cycles.
+LoadProfile profiles[NUM_DEVICES] = {
+  {13, 1, 0, 5, 15, 2000, 1000, 50, 1000, 2000},
+  {12, 1, 0, 5, 15, 2000, 1000, 50, 1000, 2000},
+  {14, 1, 0, 5, 15, 2000, 1000, 50, 1000, 2000},
+  {27, 2, 0, 5, 15, 2000, 1000, 50, 1000, 2000},
+  {26, 2, 0, 5, 15, 2000, 1000, 50, 1000, 2000},
+  {25, 2, 0, 5, 15, 2000, 1000, 50, 1000, 2000},
+  {33, 3, 0, 5, 15, 2000, 1000, 50, 1000, 2000},
+  {32, 3, 0, 5, 15, 2000, 1000, 50, 1000, 2000},
+  {35, 3, 0, 5, 15, 2000, 1000, 50, 1000, 2000},
+  {15, 3, 0, 5, 15, 2000, 1000, 50, 1000, 2000}
+};
+
+// schedule[hour][device] — true means "run this device at the top of this hour"
+bool schedule[24][NUM_DEVICES] = { {false} };
+
+// Tracks the last hour the schedule fired, so it only triggers once per hour
+// rather than repeatedly during the ~1 second window where tm_sec == 0.
+int lastRunHour = -1;
+
+Servo myServo[NUM_DEVICES];  // one Servo object per device
+
+
+// SETUP — runs once at boot
+void setup() {
+  Serial.begin(115200);
+
+  // --- Connect to WiFi (blocks until connected) ---
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting to WiFi");
+  while (WiFi.status() != WL_CONNECTED) { delay(500); Serial.print("."); }
+  Serial.println();
+  Serial.print("Connected. Open http://");
+  Serial.print(WiFi.localIP());
+  Serial.println("/ in a browser on the same network.");
+
+  // --- Sync real-world time via NTP (non-blocking; used later for scheduling) ---
+  configTime(gmtOffset_sec, daylightOffset_sec, ntpServer);
+
+  // --- Home each servo to its resting position on boot ---
+  for (int i = 0; i < NUM_DEVICES; i++) {
+    // Convert resting displacement (mm) -> servo angle (deg) via arc-length formula
+    float aRest = profiles[i].displResting * 360.0 / (pinion_pitchdiameter * PI);
+    myServo[i].attach(profiles[i].pin);   // connect this servo to its PWM channel
+    myServo[i].write((int)aRest);         // move to resting angle
+    delay(200);                           // give it time to physically get there
+    myServo[i].detach();                  // release the pin (avoids idle jitter/hum)
+  }
+
+  server.begin();  // start listening for HTTP connections
+}
+
+
+// MAIN LOOP — runs continuously after setup()
+void loop() {
+  handleSchedule();  // fire any devices scheduled for the current hour
+  handleClient();     // handle one incoming web request, if any
+  delay(50);          // ~20 iterations/second
+}
+
+
+// SCHEDULE CHECK — fires at the top of the hour
+void handleSchedule() {
+  struct tm timeinfo;
+  if (!getLocalTime(&timeinfo)) return;  // bail out if time hasn't synced yet
+
+  // Trigger only at the top of the hour, and only once per hour
+  if (timeinfo.tm_min == 0 && timeinfo.tm_sec == 0 && timeinfo.tm_hour != lastRunHour) {
+    lastRunHour = timeinfo.tm_hour;
+    Serial.printf("Hour %02d:00 - running scheduled devices\n", timeinfo.tm_hour);
+
+    for (int d = 0; d < NUM_DEVICES; d++) {
+      if (schedule[timeinfo.tm_hour][d]) {
+        Serial.printf("  Device %d (pin %d)\n", d + 1, profiles[d].pin);
+        myServo[d].attach(profiles[d].pin);  // connect pin for this run
+        performTask(d);                       // run the full load sequence
+        myServo[d].detach();                  // release pin when done
+      }
+    }
+  }
+}
+
+
+// LOAD SEQUENCE — runs one full engage/cycle/disengage sequence for
+// a single device
+void performTask(int d) {
+  LoadProfile &p = profiles[d];  // reference — alias for profiles[d], not a copy
+
+  // Convert this device's three displacement targets (mm) into servo angles (deg)
+  int aRest   = (int)(p.displResting  * 360.0 / (pinion_pitchdiameter * PI));
+  int aUnload = (int)(p.displUnloaded * 360.0 / (pinion_pitchdiameter * PI));
+  int aPeak   = (int)(p.displPeak     * 360.0 / (pinion_pitchdiameter * PI));
+
+  // Engage: move from resting into contact (unloaded) position
+  moveServo(myServo[d], aRest, aUnload, p.timeEngagement);
+  delay(500);  // fixed settle pause, not part of the per-device profile
+
+  // Run the configured number of load/unload cycles
+  for (int n = 0; n < p.numCycles; n++) {
+    moveServo(myServo[d], aUnload, aPeak,   p.timeLoading);    // ramp up to peak load
+    delay(p.timeDwell);                                        // hold at peak
+    moveServo(myServo[d], aPeak,   aUnload, p.timeUnloading);  // ramp back down
+    delay(timeRest);                                           // rest before next cycle
+  }
+
+  // Disengage: retract back to resting position
+  moveServo(myServo[d], aUnload, aRest, p.timeDisengagement);
+}
+
+
+// Moves a single servo smoothly from startAngle to endAngle over
+// totalTime milliseconds, one degree at a time.
+void moveServo(Servo &s, int startAngle, int endAngle, int totalTime) {
+  int numSteps = abs(endAngle - startAngle);
+  if (numSteps == 0) return;                 // nothing to do; also avoids divide-by-zero below
+  int delayPerStep = totalTime / numSteps;   // spread totalTime evenly across each degree of travel
+
+  if (startAngle < endAngle) {
+    for (int pos = startAngle; pos <= endAngle; pos++) { s.write(pos); delay(delayPerStep); }
+  } else {
+    for (int pos = startAngle; pos >= endAngle; pos--) { s.write(pos); delay(delayPerStep); }
+  }
+}
+
+
+// WEB SERVER — accepts one client connection, reads the raw HTTP
+// request, dispatches it, and sends back the control page.
+void handleClient() {
+  WiFiClient client = server.available();
+  if (!client) return;  // no client waiting; nothing to do this iteration
+
+  currentTime = millis();
+  previousTime = currentTime;
+  String currentLine = "";  // scratch buffer used only to detect the blank line that ends HTTP headers
+  header = "";               // full raw request text accumulates here; accumulator variable
+
+  while (client.connected() && currentTime - previousTime <= timeoutTime) {
+    currentTime = millis();
+    if (client.available()) {
+      char c = client.read();
+      header += c;  // every byte read gets appended here, even \r and \n 
+
+      if (c == '\n') {
+        // A blank line (currentLine empty) marks the end of the HTTP request headers
+        if (currentLine.length() == 0) {
+          processRequest(header);  // parse the path/query string and apply any changes
+
+          // Send a standard HTTP response followed by the HTML page
+          client.println("HTTP/1.1 200 OK");
+          client.println("Content-type:text/html");
+          client.println("Connection: close");
+          client.println();
+          sendPage(client);
+          client.println();
+          break;
+        } else {
+          currentLine = "";  // reset for the next line
+        }
+      } else if (c != '\r') {
+        // Build up currentLine char by char, skipping \r so blank-line
+        // detection above works correctly (HTTP lines end in \r\n)
+        currentLine += c;
+      }
+    }
+  }
+  header = "";
+  client.stop();
+}
+
+
+// Extracts the value of a single query-string parameter (e.x. "h=")
+// from the raw request text. 
+// Acceptable here since all values used are numeric.
+String getParam(String &req, const char* key) {
+  int idx = req.indexOf(key);
+  if (idx < 0) return "";                 // key not present at all
+
+  int start = idx + strlen(key);          // index right after "key="
+  int endA  = req.indexOf('&', start);    // next parameter, if any
+  int endB  = req.indexOf(' ', start);    // end of the URL (before " HTTP/1.1")
+
+  // Pick whichever terminator comes first (i.e. actually bounds this value)
+  int end;
+  if (endA < 0)      end = endB;
+  else if (endB < 0) end = endA;
+  else               end = (endA < endB) ? endA : endB;
+  if (end < 0) end = req.length();  // fallback: take the rest of the string
+
+  return req.substring(start, end);
+}
+
+
+// Dispatches a request based on its path:
+//   /sched -> toggle one schedule cell
+//   /prof -> overwrite one device's load profile
+void processRequest(String &req) {
+  // --- Toggle schedule cell ---
+  if (req.indexOf("GET /sched?") >= 0) {
+    int h = getParam(req, "h=").toInt();
+    int d = getParam(req, "d=").toInt();
+    if (h >= 0 && h < 24 && d >= 0 && d < NUM_DEVICES) {
+      schedule[h][d] = !schedule[h][d];
+    }
+    return;
+  }
+
+  // --- Update one device's full load profile ---
+  if (req.indexOf("GET /prof?") >= 0) {
+    int d = getParam(req, "d=").toInt();
+    if (d >= 0 && d < NUM_DEVICES) {
+      profiles[d].pin               = getParam(req, "pin=").toInt();
+      profiles[d].numCycles         = getParam(req, "cyc=").toInt();
+      profiles[d].displResting      = getParam(req, "r=").toFloat();
+      profiles[d].displUnloaded     = getParam(req, "u=").toFloat();
+      profiles[d].displPeak         = getParam(req, "p=").toFloat();
+      profiles[d].timeEngagement    = getParam(req, "te=").toInt();
+      profiles[d].timeLoading       = getParam(req, "tl=").toInt();
+      profiles[d].timeDwell         = getParam(req, "td=").toInt();
+      profiles[d].timeUnloading     = getParam(req, "tu=").toInt();
+      profiles[d].timeDisengagement = getParam(req, "tds=").toInt();
+    }
+    return;
+  }
+}
+
+
+// Builds and streams the full HTML control page (schedule grid +
+// load-profile edit forms) back to the connected client.
+void sendPage(WiFiClient &client) {
+  // ---------- HEAD + STYLE ----------
+  client.println("<!DOCTYPE html><html>");
+  client.println("<head><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">");
+  client.println("<title>STEMS Controller</title>");
+  client.println("<style>");
+  client.println("html { font-family: Helvetica, Arial, sans-serif; text-align: center; }");
+  client.println("body { margin: 20px; }");
+  client.println("h1 { color: #143774; }");
+  client.println("h2 { color: #557; margin-top: 30px; }");
+  client.println("table { border-collapse: collapse; margin: 10px auto; font-size: 13px; }");
+  client.println("th, td { border: 1px solid #999; padding: 4px 6px; }");
+  client.println("th { background: #143774; color: white; }");
+  client.println("td.on  { background: #4CAF50; }");   // green = scheduled ON
+  client.println("td.off { background: #eeeeee; }");   // gray  = scheduled OFF
+  client.println("td.on a, td.off a { display: block; text-decoration: none; color: inherit; padding: 6px 10px; font-weight: bold; }");
+  client.println("input[type=number] { width: 60px; }");
+  client.println("button.btn { background: #143774; color: white; border: none; padding: 6px 12px; cursor: pointer; }");
+  client.println("button.btn:hover { background: #2a5298; }");
+  client.println("</style></head><body>");
+
+  client.println("<h1>STEMS Device Controller</h1>");
+
+  // ---------- SCHEDULE GRID ----------
+  client.println("<h2>Schedule</h2>");
+  client.println("<p>Click a cell to toggle. Devices run at the top of each marked hour.</p>");
+  client.println("<table><tr><th>Hour</th>");
+  for (int d = 0; d < NUM_DEVICES; d++) client.printf("<th>Dev %d</th>", d + 1);
+  client.println("</tr>");
+
+  for (int h = 0; h < 24; h++) {
+    client.printf("<tr><th>%02d:00</th>", h);
+    for (int d = 0; d < NUM_DEVICES; d++) {
+      const char* cls  = schedule[h][d] ? "on"  : "off";
+      const char* mark = schedule[h][d] ? "X"   : "&nbsp;";  // &nbsp; keeps the cell clickable when empty
+      // Each cell links to /sched?h=<row>&d=<col> — clicking it toggles that exact cell
+      client.printf("<td class=\"%s\"><a href=\"/sched?h=%d&d=%d\">%s</a></td>", cls, h, d, mark);
+    }
+    client.println("</tr>");
+  }
+  client.println("</table>");
+
+  // ---------- LOAD PROFILE FORMS ----------
+  client.println("<h2>Load Profiles</h2>");
+  client.println("<p>Edit values and click Save on each row.</p>");
+  client.println("<table>");
+  client.println("<tr><th>Device</th><th>Pin</th><th>Cycles</th>"
+                 "<th>Rest (mm)</th><th>Unload (mm)</th><th>Peak (mm)</th>"
+                 "<th>Engage (ms)</th><th>Load (ms)</th><th>Dwell (ms)</th>"
+                 "<th>Unload (ms)</th><th>Disengage (ms)</th><th></th></tr>");
+
+  for (int d = 0; d < NUM_DEVICES; d++) {
+    LoadProfile &p = profiles[d];
+
+    // One <form> per device row, submitting via GET to /prof.
+    // NOTE: <form> wrapping a <tr> directly isn't strict HTML, but all modern browsers render it fine.
+    client.println("<form action=\"/prof\" method=\"get\">");
+
+    // Visible label is 1-indexed ("Dev N"); hidden input carries the real 0-indexed array index
+    client.printf("<tr><th>Dev %d<input type=\"hidden\" name=\"d\" value=\"%d\"></th>", d + 1, d);
+
+    client.printf("<td><input type=\"number\" name=\"pin\" value=\"%d\"></td>", p.pin);
+    client.printf("<td><input type=\"number\" name=\"cyc\" value=\"%d\"></td>", p.numCycles);
+    client.printf("<td><input type=\"number\" step=\"0.1\" name=\"r\"  value=\"%.1f\"></td>", p.displResting);
+    client.printf("<td><input type=\"number\" step=\"0.1\" name=\"u\"  value=\"%.1f\"></td>", p.displUnloaded);
+    client.printf("<td><input type=\"number\" step=\"0.1\" name=\"p\"  value=\"%.1f\"></td>", p.displPeak);
+    client.printf("<td><input type=\"number\" name=\"te\"  value=\"%d\"></td>", p.timeEngagement);
+    client.printf("<td><input type=\"number\" name=\"tl\"  value=\"%d\"></td>", p.timeLoading);
+    client.printf("<td><input type=\"number\" name=\"td\"  value=\"%d\"></td>", p.timeDwell);
+    client.printf("<td><input type=\"number\" name=\"tu\"  value=\"%d\"></td>", p.timeUnloading);
+    client.printf("<td><input type=\"number\" name=\"tds\" value=\"%d\"></td>", p.timeDisengagement);
+    client.println("<td><button class=\"btn\" type=\"submit\">Save</button></td></tr>");
+    client.println("</form>");
+  }
+  client.println("</table>");
+
+  client.println("</body></html>");
+}
